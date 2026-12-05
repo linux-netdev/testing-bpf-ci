@@ -159,10 +159,16 @@ unsigned int dsa_bridge_num_get(const struct net_device *bridge_dev, int max)
 		bridge_num = find_next_zero_bit(&dsa_fwd_offloading_bridges,
 						DSA_MAX_NUM_OFFLOADING_BRIDGES,
 						1);
-		if (bridge_num > max)
+		if (bridge_num >= DSA_MAX_NUM_OFFLOADING_BRIDGES ||
+		    bridge_num > max)
 			return 0;
 
 		set_bit(bridge_num, &dsa_fwd_offloading_bridges);
+	} else if (bridge_num > max) {
+		/* A switch with a larger limit, maybe in another tree, numbered
+		 * this bridge already, beyond what this switch can encode
+		 */
+		return 0;
 	}
 
 	return bridge_num;
@@ -171,10 +177,13 @@ unsigned int dsa_bridge_num_get(const struct net_device *bridge_dev, int max)
 void dsa_bridge_num_put(const struct net_device *bridge_dev,
 			unsigned int bridge_num)
 {
-	/* Since we refcount bridges, we know that when we call this function
-	 * it is no longer in use, so we can just go ahead and remove it from
-	 * the bit mask.
+	/* The bridge is no longer offloaded by the tree that calls this, but
+	 * the number is global: another tree may still offload the bridge
+	 * under it.
 	 */
+	if (dsa_bridge_num_find(bridge_dev) == bridge_num)
+		return;
+
 	clear_bit(bridge_num, &dsa_fwd_offloading_bridges);
 }
 
@@ -786,7 +795,7 @@ static int dsa_tree_setup_switches(struct dsa_switch_tree *dst)
 
 static int dsa_tree_setup_conduit(struct dsa_switch_tree *dst)
 {
-	struct dsa_port *cpu_dp;
+	struct dsa_port *cpu_dp, *prev_dp;
 	int err = 0;
 
 	rtnl_lock();
@@ -798,12 +807,27 @@ static int dsa_tree_setup_conduit(struct dsa_switch_tree *dst)
 
 		err = dsa_conduit_setup(conduit, cpu_dp);
 		if (err)
-			break;
+			goto teardown;
 
 		/* Replay conduit state event */
 		dsa_tree_conduit_admin_state_change(dst, conduit, admin_up);
 		dsa_tree_conduit_oper_state_change(dst, conduit,
 						   netif_oper_up(conduit));
+	}
+
+	rtnl_unlock();
+
+	return 0;
+
+teardown:
+	dsa_tree_for_each_cpu_port(prev_dp, dst) {
+		struct net_device *conduit = prev_dp->conduit;
+
+		if (prev_dp == cpu_dp)
+			break;
+
+		dsa_tree_conduit_admin_state_change(dst, conduit, false);
+		dsa_conduit_teardown(conduit);
 	}
 
 	rtnl_unlock();
